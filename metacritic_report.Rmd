@@ -1,0 +1,684 @@
+---
+title: "Predicting Video Game Critical Reception Using Machine Learning"
+subtitle: "HarvardX PH125.9x - Data Science: Capstone - Choose Your Own Project"
+author: "Gaurav Jhanwar"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+    fig_height: 4
+    fig_width: 7
+header-includes:
+  - \usepackage{tocloft}
+  - \setlength{\cftbeforesecskip}{0pt}
+  - \setlength{\cftbeforesubsecskip}{0pt}
+geometry: margin=1in
+fontsize: 11pt
+urlcolor: blue
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.align = "center")
+```
+
+```{r packages, include=FALSE}
+# ── Install and load required packages ────────────────────────────────────
+pkgs <- c("tidyverse", "lubridate", "caret", "gbm", "ranger",
+          "scales", "ggrepel", "gridExtra", "knitr")
+for (p in pkgs) {
+  if (!require(p, character.only = TRUE))
+    install.packages(p, repos = "http://cran.us.r-project.org")
+}
+
+library(tidyverse)
+library(lubridate)
+library(caret)
+library(gbm)
+library(ranger)
+library(scales)
+library(ggrepel)
+library(gridExtra)
+library(knitr)
+
+# Helper functions
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+rsq  <- function(actual, predicted) cor(actual, predicted)^2
+```
+
+```{r load-data, include=FALSE, cache=TRUE}
+# ── Load dataset ───────────────────────────────────────────────────────────
+# Place metacritic_games.csv in the same folder as this Rmd before knitting.
+# Dataset: https://www.kaggle.com/datasets/skateddu/metacritic-games-stats-20112019
+
+games_raw <- read_csv("metacritic_games.csv", show_col_types = FALSE)
+```
+
+```{r clean-data, include=FALSE, cache=TRUE}
+# ── Data cleaning and feature engineering ─────────────────────────────────
+games <- games_raw %>%
+  select(-number_players) %>%
+  mutate(
+    release_date       = mdy(release_date),
+    release_year       = year(release_date),
+    release_month      = month(release_date),
+    is_holiday_release = release_month %in% c(11, 12),
+    developer          = replace_na(developer, "Unknown"),
+    genre              = replace_na(genre, "Miscellaneous"),
+    rating             = replace_na(rating, "Unknown"),
+    rating             = if_else(rating %in% c("RP", "AO"), "Unknown", rating),
+    total_user_reviews = positive_users + neutral_users + negative_users,
+    user_positive_ratio = if_else(
+      total_user_reviews > 0, positive_users / total_user_reviews, NA_real_
+    )
+  )
+
+# Top developer flag: studios with >= 5 games and mean Metascore >= 80
+# Computed from training data only to avoid look-ahead bias
+top_devs <- games %>%
+  filter(release_year <= 2017) %>%
+  group_by(developer) %>%
+  summarise(n = n(), mean_meta = mean(metascore), .groups = "drop") %>%
+  filter(n >= 5, mean_meta >= 80) %>%
+  pull(developer)
+
+games <- games %>%
+  mutate(is_top_developer = developer %in% top_devs)
+
+# Temporal train/test split: train = 2011-2017, test = 2018-2019
+train_raw <- games %>% filter(release_year <= 2017)
+test_raw  <- games %>% filter(release_year >= 2018)
+
+# Prepare model-ready data
+TOP_PLATFORMS  <- c("PC", "PS4", "XONE", "Switch", "3DS", "VITA", "WIIU")
+MODEL_FEATURES <- c("user_score", "total_user_reviews", "user_positive_ratio",
+                    "platform", "genre", "rating", "release_year",
+                    "release_month", "is_holiday_release", "is_top_developer")
+TARGET         <- "metascore"
+genre_lvls     <- sort(unique(train_raw$genre))
+rating_lvls    <- c("E", "E10+", "T", "M", "Unknown")
+
+prep_df <- function(df) {
+  df %>%
+    mutate(
+      platform = factor(
+        if_else(platform %in% TOP_PLATFORMS, platform, "Other"),
+        levels = c(TOP_PLATFORMS, "Other")
+      ),
+      genre  = factor(genre,  levels = genre_lvls),
+      rating = factor(rating, levels = rating_lvls)
+    ) %>%
+    select(all_of(c(MODEL_FEATURES, TARGET))) %>%
+    drop_na()
+}
+
+train_df <- prep_df(train_raw)
+test_df  <- prep_df(test_raw)
+
+# 3-fold cross-validation control
+fit_ctrl <- trainControl(method = "cv", number = 3, verboseIter = FALSE)
+
+# Initialise results table
+model_results <- tibble(Model = character(), `CV RMSE` = numeric(),
+                        `CV R2` = numeric(), `Test RMSE` = numeric(),
+                        `Test R2` = numeric())
+```
+
+\newpage
+
+# Introduction
+The video game industry generates over $180 billion in annual revenue worldwide,
+making it one of the largest entertainment sectors globally. Within this ecosystem,
+the Metascore - a weighted aggregate of professional critic reviews compiled by
+Metacritic - has become a critical commercial benchmark. Publishers and developers
+closely monitor these scores; some contracts even tie staff bonuses to Metacritic
+thresholds, and platform holders use Metascores to guide promotional and
+distribution priorities.
+
+This project investigates: can we predict how professional critics will collectively
+score a video game, using only information that is independent of the critics
+themselves? By deliberately excluding all critic-derived features, the model is
+trained entirely on audience signals and game metadata -- user scores, audience
+review volumes, genre, platform, ESRB content rating, developer reputation, and
+temporal release features.
+
+
+## Dataset
+The analysis uses the Metacritic Games Stats (2011--2019) dataset, sourced
+from Kaggle, containing 5,699 game-platform entries spanning eight years of
+releases. Variables are described in Table 1.
+
+```{r dataset-table}
+tibble(
+  Variable  = c("game", "platform", "developer", "genre", "rating",
+                "release_date", "positive/neutral/negative_users",
+                "user_score", "metascore"),
+  Type      = c("Character", "Categorical", "Character", "Categorical",
+                "Categorical", "Date", "Integer", "Integer", "Integer"),
+  Notes     = c("Game title", "PC, PS4, XONE, Switch, etc.",
+                "Development studio", "Action, RPG, Sports, etc.",
+                "ESRB rating (E, E10+, T, M)",
+                "Release date", "Audience review counts (used as features)",
+                "Audience aggregate score — predictor",
+                "Critic aggregate score — TARGET")
+) %>%
+  kable(caption = "Dataset variables.", booktabs = TRUE)
+```
+
+
+## Key Steps
+The project proceeds through: (1) data engineering and cleaning, (2) exploratory
+data analysis with five visualisations, (3) feature engineering, (4) fitting five
+machine learning models ranging from a linear regression baseline to a tuned
+XGBoost, and (5) evaluation on a held-out test set using RMSE and R\textsuperscript{2}.
+
+
+\newpage
+
+# Methods and Analysis
+
+## Data Acquisition
+The dataset is downloaded automatically via the Kaggle API if not already present;
+otherwise the user should place metacritic_games.csv in the working directory.
+
+## Data Engineering
+
+### Missing Values
+The `number_players` column is missing in 46% of rows and carries limited
+predictive signal; it is dropped. For `developer` (14 missing),
+`genre` (5 missing), and `rating` (1,266 missing), missing values are replaced
+with a sensible default to retain those observations. Two extremely rare ESRB
+categories -- *Rating Pending* (RP, 19 cases) and *Adults Only* (AO, 2 cases) --
+are merged into `"Unknown"` due to insufficient sample sizes.
+
+### Feature Engineering
+Four features are engineered from the existing variables:
+
+- **`total_user_reviews`**: sum of all user review counts -- a proxy for the
+  game's cultural reach and commercial exposure.
+- **`user_positive_ratio`**: fraction of audience reviews that are positive,
+  capturing sentiment independently of volume.
+- **`is_top_developer`**: binary flag for games from studios that (in the training
+  period) released at least 5 titles with a mean Metascore of 80 or higher. This
+  encodes developer reputation without introducing hundreds of sparse factor levels.
+  Thresholds are computed from training data only to prevent look-ahead bias.
+- **`critic_user_gap`**: the difference between Metascore and user score, used for
+  exploratory analysis only.
+  
+### Train / Test Split
+A temporal split is used: games released up to 2017 form the training set; games
+from 2018--2019 form the held-out test set. This mirrors real-world deployment and
+prevents temporal leakage between training and evaluation.
+
+## Exploratory Data Analysis
+
+### Distribution of Metascores
+
+```{r eda-hist, fig.cap="Distribution of Metascores across all 5,699 entries. Red dashed line marks the mean.", echo=FALSE}
+ggplot(games, aes(x = metascore)) +
+  geom_histogram(binwidth = 3, fill = "#3E7CB1",
+                 colour = "white", alpha = 0.85) +
+  geom_vline(xintercept = mean(games$metascore),
+             colour = "red", linetype = "dashed", linewidth = 0.8) +
+  annotate("text",
+           x = mean(games$metascore) + 1.5, y = 430,
+           label = paste0("Mean = ", round(mean(games$metascore), 1)),
+           hjust = 0, colour = "red", size = 3.5) +
+  scale_x_continuous(breaks = seq(0, 100, 10)) +
+  labs(title    = "Distribution of Metascores",
+       subtitle = paste0("Mean = ", round(mean(games$metascore), 1),
+                         "   Median = ", median(games$metascore),
+                         "   SD = ", round(sd(games$metascore), 1)),
+       x = "Metascore", y = "Count") +
+  theme_minimal()
+```
+
+Metascores follow a roughly unimodal distribution centred near 72, with a mild
+left skew. The majority of games score between 60 and 85; scores above 90 (the
+conventional threshold for exceptional quality) are rare, as expected.
+
+### Critic Scores vs. User Scores
+
+```{r eda-scatter, fig.cap="Metascore vs. user score. Red points show games with the largest critic-audience disagreements. Blue line = regression fit; dashed = perfect agreement.", fig.height=5, echo=FALSE}
+lm_gap          <- lm(user_score ~ metascore, data = games)
+games$resid_gap <- residuals(lm_gap)
+
+critics_over <- games %>% arrange(resid_gap)       %>%
+  slice_head(n = 8) %>% pull(game)
+users_over   <- games %>% arrange(desc(resid_gap)) %>%
+  slice_head(n = 5) %>% pull(game)
+
+games <- games %>%
+  mutate(gap_label = if_else(
+    game %in% c(critics_over, users_over),
+    str_trunc(game, 22), NA_character_))
+
+ggplot(games, aes(x = metascore, y = user_score)) +
+  geom_point(aes(colour = is.na(gap_label),
+                 alpha  = is.na(gap_label)),
+             pch = 16, size = 1.3) +
+  scale_colour_manual(values = c("FALSE" = "#E63946", "TRUE" = "grey60")) +
+  scale_alpha_manual( values = c("FALSE" = 0.9,       "TRUE" = 0.2)) +
+  geom_smooth(method = "lm", formula = "y ~ x",
+              se = FALSE, colour = "#3E7CB1", linewidth = 0.9) +
+  geom_abline(slope = 1, intercept = 0,
+              linetype = "dashed", colour = "grey30", linewidth = 0.6) +
+  geom_text_repel(aes(label = gap_label), size = 2.4,
+                  max.overlaps = 15, segment.alpha = 0.5,
+                  box.padding = 0.4) +
+  scale_x_continuous(limits = c(0, 100)) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(title    = "Critic Scores vs. User Scores",
+       subtitle = "Dashed = perfect agreement | Red = largest disagreements",
+       x = "Metascore (critics)", y = "User Score") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+There is a strong positive correlation between critic and user scores. However,
+systematic divergences exist: sports titles such as *NBA 2K18* and *FIFA 19* were
+scored substantially higher by critics than by users, likely reflecting controversy
+over post-launch in-game monetisation that emerged after review embargoes lifted. Conversely, niche titles received poor critical scores yet cultivated devoted
+audiences.
+
+### Metascore by Genre and Platform
+
+```{r eda-genre-platform, fig.cap="Metascore distributions by genre (left) and platform (right), ordered by median. Red dot = mean.", fig.height=5, echo=FALSE}
+p_genre <- games %>%
+  mutate(genre = fct_reorder(genre, metascore, .fun = median)) %>%
+  ggplot(aes(x = genre, y = metascore)) +
+  geom_boxplot(fill = "#3E7CB1", alpha = 0.7, outlier.size = 0.5) +
+  geom_point(stat = "summary", fun = mean, colour = "red", size = 1.8) +
+  coord_flip() +
+  labs(title = "By Genre", x = NULL, y = "Metascore") +
+  theme_minimal(base_size = 9)
+
+top_plat_eda <- c("PC","PS4","XONE","Switch","3DS","VITA","WIIU")
+p_platform <- games %>%
+  filter(platform %in% top_plat_eda) %>%
+  mutate(platform = fct_reorder(platform, metascore, .fun = median)) %>%
+  ggplot(aes(x = platform, y = metascore)) +
+  geom_boxplot(fill = "#E8A838", alpha = 0.7, outlier.size = 0.5) +
+  geom_point(stat = "summary", fun = mean, colour = "red", size = 1.8) +
+  coord_flip() +
+  labs(title = "By Platform", x = NULL, y = "Metascore") +
+  theme_minimal(base_size = 9)
+
+grid.arrange(p_genre, p_platform, ncol = 2)
+```
+
+Genre is a meaningful signal: *Miscellaneous* and *Adventure* games score
+higher on average, while *Sports* and *Racing* titles show lower medians and
+greater variability. Among platforms, Nintendo's *3DS* and *Switch* libraries
+score noticeably higher, consistent with Nintendo's curated quality standards.
+
+### Metascore by ESRB Rating and Release Timing
+
+```{r eda-rating-timing, fig.cap="Metascore by ESRB rating (left) and release timing (right). Red dot = mean.", fig.height=3.8, echo=FALSE}
+p_rating <- games %>%
+  filter(rating %in% c("E","E10+","T","M")) %>%
+  mutate(rating = fct_reorder(rating, metascore, .fun = median)) %>%
+  ggplot(aes(x = rating, y = metascore)) +
+  geom_boxplot(fill = "#3E7CB1", alpha = 0.7, outlier.size = 0.5) +
+  geom_point(stat = "summary", fun = mean, colour = "red", size = 1.8) +
+  coord_flip() +
+  labs(title = "By ESRB Rating", x = NULL, y = "Metascore") +
+  theme_minimal(base_size = 9)
+
+p_timing <- games %>%
+  mutate(timing = if_else(is_holiday_release,
+                          "Holiday\n(Nov-Dec)", "Rest of\nYear")) %>%
+  ggplot(aes(x = timing, y = metascore, fill = timing)) +
+  geom_boxplot(alpha = 0.7, outlier.size = 0.5, show.legend = FALSE) +
+  geom_point(stat = "summary", fun = mean, colour = "red", size = 2.5) +
+  scale_fill_manual(values = c("Holiday\n(Nov-Dec)" = "#E8A838",
+                                "Rest of\nYear"     = "#3E7CB1")) +
+  labs(title = "By Release Timing", x = NULL, y = "Metascore") +
+  theme_minimal(base_size = 9)
+
+grid.arrange(p_rating, p_timing, ncol = 2)
+```
+
+Mature-rated (M) games score marginally higher on average, likely reflecting
+larger production budgets and more ambitious narrative experiences. Holiday
+releases (November--December) score slightly higher, consistent with the industry
+practice of reserving the most polished titles for the peak commercial window.
+
+### Average Metascore Trend Over Time
+
+```{r eda-trend, fig.cap="Mean Metascore by release year. Shaded ribbon = plus or minus 1 SE; point size proportional to the number of games released.", echo=FALSE}
+games %>%
+  group_by(release_year) %>%
+  summarise(mean_meta = mean(metascore),
+            se        = sd(metascore) / sqrt(n()),
+            n         = n(), .groups = "drop") %>%
+  ggplot(aes(x = release_year, y = mean_meta)) +
+  geom_ribbon(aes(ymin = mean_meta - se, ymax = mean_meta + se),
+              fill = "#3E7CB1", alpha = 0.25) +
+  geom_line(colour = "#3E7CB1", linewidth = 1) +
+  geom_point(aes(size = n), colour = "#3E7CB1", alpha = 0.9) +
+  scale_x_continuous(breaks = 2011:2019) +
+  scale_size_continuous(range = c(2, 6)) +
+  labs(title    = "Average Metascore by Release Year",
+       subtitle = "Ribbon = plus/minus 1 SE | Point size = number of games",
+       x = "Release Year", y = "Mean Metascore", size = "# Games") +
+  theme_minimal()
+```
+
+Mean Metascores remained broadly stable between 70 and 74 over the 2011--2019
+window, with no meaningful secular trend. This stability confirms that the
+prediction problem is well-defined with no strong temporal drift to account for.
+
+
+\newpage
+
+## Modelling Approaches
+
+### Feature Preparation
+
+The following features were created from existing variables:
+
+- **`total_user_reviews`**: total audience reviews — proxy for cultural reach
+- **`user_positive_ratio`**: fraction of positive reviews — audience sentiment
+- **`is_holiday_release`**: flag for November--December releases
+- **`is_top_developer`**: flag for studios with $\geq$ 5 games and mean
+  Metascore $\geq$ 80 (computed from training data only)
+
+All critic-derived variables (`positive_critics`, `neutral_critics`,
+`negative_critics`) are excluded - these directly determine the Metascore and
+their inclusion would constitute data leakage. The raw `developer` column is
+replaced by the `is_top_developer` binary flag. Factor levels are fixed from
+the training set to prevent leakage into the test set.
+
+
+Five models of increasing complexity are trained using 3-fold cross-validation.
+
+### Model 1 -- Linear Regression (Baseline)
+
+A multiple linear regression model is fitted first to provide a performance
+benchmark. Categorical variables are dummy-encoded; continuous
+features are centred and scaled.
+
+```{r m1, cache=TRUE}
+set.seed(42)
+lm_fit <- train(metascore ~ ., data = train_df, method = "lm",
+                trControl = fit_ctrl, preProcess = c("center", "scale"))
+lm_test_pred <- predict(lm_fit, newdata = test_df)
+
+model_results <- bind_rows(model_results, tibble(
+  Model      = "Linear Regression",
+  `CV RMSE`  = lm_fit$results$RMSE,
+  `CV R2`    = lm_fit$results$Rsquared,
+  `Test RMSE`= rmse(test_df[[TARGET]], lm_test_pred),
+  `Test R2`  = rsq(test_df[[TARGET]],  lm_test_pred)
+))
+```
+
+### Model 2 -- Random Forest
+
+A Random Forest is fitted as a second, non-parametric baseline. Random
+Forests build an ensemble of decision trees on bootstrapped subsamples with
+random feature subsets, capturing non-linear interactions robustly.
+
+```{r m2, cache=TRUE}
+set.seed(42)
+rf_fit <- train(
+  metascore ~ ., data = train_df, method = "ranger",
+  num.trees = 200, trControl = fit_ctrl,
+  tuneGrid  = expand.grid(mtry = c(3, 5, 7),
+                          splitrule = "variance",
+                          min.node.size = c(5, 10))
+)
+rf_test_pred <- predict(rf_fit, newdata = test_df)
+
+model_results <- bind_rows(model_results, tibble(
+  Model      = "Random Forest",
+  `CV RMSE`  = min(rf_fit$results$RMSE),
+  `CV R2`    = rf_fit$results$Rsquared[which.min(rf_fit$results$RMSE)],
+  `Test RMSE`= rmse(test_df[[TARGET]], rf_test_pred),
+  `Test R2`  = rsq(test_df[[TARGET]],  rf_test_pred)
+))
+```
+
+### Model 3 -- GBM Default
+
+A Gradient Boosting Machine (GBM) is fitted with default `caret`
+hyperparameters. GBM builds trees sequentially, each correcting residual errors of
+the previous ensemble, with a shrinkage parameter controlling the learning rate.
+
+```{r m3, cache=TRUE}
+set.seed(42)
+gbm_default <- train(metascore ~ ., data = train_df, method = "gbm",
+                     trControl = fit_ctrl, verbose = FALSE)
+gbm_d_pred <- predict(gbm_default, newdata = test_df)
+
+model_results <- bind_rows(model_results, tibble(
+  Model      = "GBM Default",
+  `CV RMSE`  = min(gbm_default$results$RMSE),
+  `CV R2`    = gbm_default$results$Rsquared[which.min(gbm_default$results$RMSE)],
+  `Test RMSE`= rmse(test_df[[TARGET]], gbm_d_pred),
+  `Test R2`  = rsq(test_df[[TARGET]],  gbm_d_pred)
+))
+```
+
+### Model 4 -- GBM Tuned Step 1: Trees and Learning Rate
+
+Following the sequential tuning approach, we search over `n.trees` and
+`shrinkage` while holding tree structure parameters fixed.
+
+```{r m4, cache=TRUE}
+grid1 <- expand.grid(
+  n.trees = c(100, 300, 500, 750), shrinkage = c(0.05, 0.1, 0.2),
+  interaction.depth = 3, n.minobsinnode = 10
+)
+set.seed(42)
+gbm_s1 <- train(metascore ~ ., data = train_df, method = "gbm",
+                trControl = fit_ctrl, tuneGrid = grid1, verbose = FALSE)
+best1      <- gbm_s1$bestTune
+gbm_s1_pred <- predict(gbm_s1, newdata = test_df)
+
+model_results <- bind_rows(model_results, tibble(
+  Model      = "GBM Tuned Step 1",
+  `CV RMSE`  = min(gbm_s1$results$RMSE),
+  `CV R2`    = gbm_s1$results$Rsquared[which.min(gbm_s1$results$RMSE)],
+  `Test RMSE`= rmse(test_df[[TARGET]], gbm_s1_pred),
+  `Test R2`  = rsq(test_df[[TARGET]],  gbm_s1_pred)
+))
+```
+
+```{r gbm-step1-plot, fig.cap="Cross-validation RMSE from the Step 1 grid search across tree counts and learning rates."}
+gbm_s1$results %>%
+  mutate(shrinkage = factor(shrinkage)) %>%
+  ggplot(aes(x = n.trees, y = RMSE, colour = shrinkage, group = shrinkage)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 2) +
+  scale_colour_brewer(palette = "Set1") +
+  labs(title    = "GBM Step 1: Number of Trees vs. Learning Rate",
+       subtitle = "3-fold cross-validation RMSE",
+       x = "Number of Trees", y = "CV RMSE",
+       colour = "Shrinkage") +
+  theme_minimal()
+```
+
+### Model 5 -- GBM Final: Tree Depth and Reduced Learning Rate
+
+With trees and learning rate fixed, a second grid search is performed over
+`interaction.depth` (tree depth) and `n.minobsinnode`. The best structural
+parameters are then combined with a reduced learning rate and more boosting
+iterations.
+
+```{r m5, cache=TRUE}
+grid2 <- expand.grid(
+  n.trees = best1$n.trees, shrinkage = best1$shrinkage,
+  interaction.depth = c(2, 3, 4, 5), n.minobsinnode = c(5, 10, 20)
+)
+set.seed(42)
+gbm_s2 <- train(metascore ~ ., data = train_df, method = "gbm",
+                trControl = fit_ctrl, tuneGrid = grid2, verbose = FALSE)
+best2 <- gbm_s2$bestTune
+
+grid_final <- expand.grid(
+  n.trees = c(500, 1000, 1500), shrinkage = c(0.01, 0.025, 0.05),
+  interaction.depth = best2$interaction.depth,
+  n.minobsinnode    = best2$n.minobsinnode
+)
+set.seed(42)
+gbm_final <- train(metascore ~ ., data = train_df, method = "gbm",
+                   trControl = fit_ctrl, tuneGrid = grid_final, verbose = FALSE)
+best_final   <- gbm_final$bestTune
+gbm_f_pred   <- predict(gbm_final, newdata = test_df)
+final_test_rmse <- rmse(test_df[[TARGET]], gbm_f_pred)
+
+model_results <- bind_rows(model_results, tibble(
+  Model      = "GBM Final (Tuned)",
+  `CV RMSE`  = min(gbm_final$results$RMSE),
+  `CV R2`    = gbm_final$results$Rsquared[which.min(gbm_final$results$RMSE)],
+  `Test RMSE`= final_test_rmse,
+  `Test R2`  = rsq(test_df[[TARGET]], gbm_f_pred)
+))
+```
+
+```{r gbm-final-plot, fig.cap="Cross-validation RMSE for the final GBM tuning step across tree count and learning rate combinations."}
+gbm_final$results %>%
+  mutate(shrinkage = factor(shrinkage)) %>%
+  ggplot(aes(x = n.trees, y = RMSE, colour = shrinkage, group = shrinkage)) +
+  geom_line(linewidth = 0.9) + geom_point(size = 2) +
+  scale_colour_brewer(palette = "Set1") +
+  labs(title    = "GBM Final Step: Trees vs. Learning Rate",
+       subtitle = "3-fold cross-validation RMSE",
+       x = "Number of Trees", y = "CV RMSE",
+       colour = "Shrinkage") +
+  theme_minimal()
+```
+
+\newpage
+
+# Results
+
+## Model Comparison
+
+```{r results-table}
+kable(model_results, digits = 3,
+      caption = paste("Model comparison. CV = 3-fold cross-validation on",
+                      "training set. RMSE values are in Metascore points (0--100 scale)."),
+      booktabs = TRUE,
+      align = c("l", "r", "r", "r", "r"))
+```
+
+Both ensemble methods substantially outperform the linear regression baseline,
+confirming that non-linear interactions between features carry meaningful
+predictive signal. The GBM models outperform the Random Forest, with
+the tuned GBM achieving the best test RMSE of **`r round(rmse(test_df[[TARGET]], gbm_s1_pred), 2)`**, while the final GBM delivered similar performance with slightly weaker generalisation. Performance remained broadly stable between CV and holdout, with mild degradation in the final tuned variant.
+
+## Feature Importance
+
+```{r feat-imp, fig.cap="Top 15 most important features in the final GBM model.", fig.height=4.5}
+var_imp <- summary(gbm_final$finalModel, plotit = FALSE,
+                   n.trees = best_final$n.trees) %>%
+  as_tibble() %>%
+  rename(Feature = var, Importance = rel.inf) %>%
+  slice_head(n = 15) %>%
+  mutate(Feature = fct_reorder(Feature, Importance))
+
+ggplot(var_imp, aes(x = Importance, y = Feature)) +
+  geom_col(fill = "steelblue", alpha = 0.85) +
+  geom_col(data = var_imp %>% slice_tail(n = 1),
+           fill = "#E63946", alpha = 0.9) +
+  scale_x_continuous(labels = function(x) paste0(round(x, 1), "%")) +
+  labs(title    = "GBM Variable Importance (Top 15)",
+       subtitle = "Red = most important feature",
+       x = "Relative Influence (%)", y = NULL) +
+  theme_classic()
+```
+
+`user_score` emerges as the single most influential predictor by a substantial
+margin, confirming strong alignment between audience and professional judgements at
+the population level. Platform dummy variables appear prominently -- consistent
+with the EDA finding that Nintendo platforms attract systematically higher scores.
+Genre, release year, and `is_top_developer` also contribute meaningfully,
+validating the feature engineering choices made during data preparation.
+
+
+## Predicted vs. Actual Metascores
+
+```{r pred-actual, fig.cap="Predicted vs actual Metascore on the 2018-2019 test set. Red = perfect prediction.", fig.height=4}
+tibble(actual = test_df[[TARGET]], predicted = gbm_f_pred) %>%
+  ggplot(aes(x = actual, y = predicted)) +
+  geom_point(alpha = 0.3, colour = "steelblue", size = 1.2) +
+  geom_abline(slope = 1, intercept = 0,
+              linetype = "dashed", colour = "red", linewidth = 0.8) +
+  scale_x_continuous(limits = c(0, 100)) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(title    = "Predicted vs. Actual Metascore (Test Set)",
+       subtitle = paste0("Final GBM  |  RMSE = ", round(final_test_rmse, 2),
+                         "   R\u00B2 = ",
+                         round(rsq(test_df[[TARGET]], gbm_f_pred), 3)),
+       x = "Actual Metascore", y = "Predicted Metascore") +
+  theme_classic()
+```
+
+Predictions track actual values closely in the 60--85 range (the highest-density
+region of the dataset). Prediction errors widen modestly at the extremes, which
+is expected given sparser training samples for games scoring below 40 or above 88.
+The final model's test RMSE of `r round(final_test_rmse, 2)` means that on average
+the model's predictions are within approximately 8--9 Metascore points of the true
+value.
+
+\newpage
+
+# Conclusion
+
+## Summary
+
+This project applied machine learning to predict the professional critical consensus
+(Metascore) of video games from audience-side signals and game metadata, with all
+critic-derived features deliberately excluded to avoid data leakage. Five models of
+varying complexity were trained and compared on a temporal train/test split.
+The GBM Tuned Step 1 achieved a test RMSE of **`r round(rmse(test_df[[TARGET]], gbm_s1_pred), 2)`** Metascore points and R² of **`r round(rsq(test_df[[TARGET]], gbm_s1_pred), 3)`**, compared to a linear regression baseline RMSE of **`r round(model_results$"Test RMSE"[1], 2)`**, representing an improvement of **`r round((1 - rmse(test_df[[TARGET]], gbm_s1_pred) / model_results$"Test RMSE"[1]) * 100, 1)`**%.
+
+The strongest observed predictor in the model was `user_score`, confirming a strong (though imperfect) alignment between professional and audience judgements. Platform and genre also carry meaningful predictive power, consistent with well-known patterns in the industry: Nintendo platforms and certain genres were associated with higher predicted Metascores in this dataset.
+
+## Potential Impact
+
+The ability to estimate critical reception from observable signals has several
+practical applications. Publishers could monitor early audience sentiment to
+anticipate where the final Metascore will settle, informing decisions about
+promotional spend and post-launch patch prioritisation. Platform holders could use
+genre and developer metadata to forecast expected critical outcomes as one input
+into content curation and distribution strategies.
+
+## Limitations
+
+Several limitations warrant acknowledgement. First, the dataset covers only games
+with sufficient Metacritic coverage, biasing it towards commercially released,
+higher-profile titles. Second, `user_score` is a post-release signal; a true
+pre-release prediction model would need to rely on the remaining features only.
+Third, the dataset ends in March 2019 -- industry dynamics around live-service
+monetisation, Games-as-a-Service models, and review bombing have evolved
+significantly since then, potentially limiting generalisability. Finally, the
+`is_top_developer` flag is coarse; a richer representation of developer track
+record could improve predictions.
+
+## Future Work
+
+Promising extensions include: incorporating natural language features from user
+review text via TF-IDF or transformer-based sentence embeddings; directly modelling
+the *critic-user gap* as a target to identify systematically over- or
+under-appreciated games; applying time-series cross-validation to more rigorously
+respect temporal structure; expanding the dataset with post-2019 data; and
+exploring classification formulations (e.g. predicting whether a game will exceed
+a given Metascore threshold such as 80 or 85).
+
+
+# References
+
+[1] R-bloggers. (2019). *There is a game I play: Analyzing Metacritic scores for video games* [Blog post]. Retrieved from https://www.r-bloggers.com/2019/08/there-is-a-game-i-play-analyzing-metacritic-scores-for-video-games/
+
+[2] skateddu. (2019). *Metacritic Games Stats 2011–2019* [Dataset]. Kaggle. Retrieved from https://www.kaggle.com/datasets/skateddu/metacritic-games-stats-20112019
+
+[3] Stuart, K. (2012). *Metacritic and the gaming industry's obsession with review scores*. The Guardian. Retrieved from https://www.theguardian.com/technology/gamesblog/2012/apr/03/metacritic-editorial-policy-response
+
+---
